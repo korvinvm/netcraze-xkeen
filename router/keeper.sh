@@ -14,6 +14,14 @@ TICK=15
 # сколько тиков живёт проход: по умолчанию бесконечно (автозапуск),
 # cron может задать KEEPER_TICKS=20 и поднимать заново каждую минуту
 MAX_TICKS=${KEEPER_TICKS:-100000000}
+# Сколько тиков подряд без ответа считать смертью сервера. 2 вместо 3: простой при
+# смене выхода сокращается с ~2.5 мин до ~45 с. Ложных смен это не добавляет, потому
+# что перед каждым счётом уже идёт probe_sites из трёх адресов: если хоть один отвечает,
+# туннель считается живым и счётчик сбрасывается.
+FAILS_TO_SWITCH=${FAILS_TO_SWITCH:-2}
+# Пауза между сменами сервера. Каждая смена = перезапуск Xray = 4-8 с без DNS у всех
+# клиентов LAN, поэтому при повальном отказе пула нельзя крутить серверы каждые 15 с.
+ROTATE_COOLDOWN=${ROTATE_COOLDOWN:-30}
 WORK="/opt/var/xray-sub"
 CFG="/opt/etc/xray/configs"
 POOL="$WORK/pool.txt"
@@ -178,16 +186,16 @@ while [ $tick -lt $MAX_TICKS ]; do
             log "нет интернета у самого роутера — клиенты напрямую"
             apply_direct
             fails=0
-        elif [ "$fails" -lt 3 ]; then
-            log "туннель не отвечает (проба $fails из 3) — ждём, сервер не меняем"
+        elif [ "$fails" -lt "$FAILS_TO_SWITCH" ]; then
+            log "туннель не отвечает (проба $fails из $FAILS_TO_SWITCH) — ждём, сервер не меняем"
         else
             now_s=$(date +%s)
             last=$(cat "$WORK/last_switch" 2>/dev/null || echo 0)
-            if [ $((now_s - last)) -lt 90 ]; then
+            if [ $((now_s - last)) -lt "$ROTATE_COOLDOWN" ]; then
                 log "смена сервера была $((now_s - last))с назад — пауза, чтобы не гонять Xray"
             else
                 echo "$now_s" > "$WORK/last_switch"
-                log "три пробы подряд без ответа — переключаю сервер"
+                log "две пробы подряд без ответа — переключаю сервер"
                 if ! try_servers; then
                     log "свободных серверов нет — обновляю подписку"
                     /opt/etc/xray/sub-sync.sh
