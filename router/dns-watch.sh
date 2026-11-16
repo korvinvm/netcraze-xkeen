@@ -13,6 +13,7 @@
 # DRY=1 — только пишет в лог, ничего не перезапускает.
 
 TICK=${TICK:-5}
+DNP=${DNP:-5354}          # порт DNS-входа Xray
 LOG=/opt/var/log/dns-watch.log
 PIDF=/opt/var/run/dnswatch.pid
 LOCK=/opt/var/run/dnswatch.lock
@@ -46,7 +47,21 @@ log() {
 }
 
 listener_ok() {
-    netstat -tuln 2>/dev/null | grep -q ':5354'
+    netstat -tuln 2>/dev/null | grep -q ":$DNP"
+}
+
+# --- работает ли DNS для клиентов на самом деле ------------------------------
+# Слушатель в netstat ничего не доказывает: 16.11.2026 порт :5354 слушал, Xray был жив,
+# а DNS-модуль уходил в DoH 8.8.8.8, получал таймаут 4 с, потом второй апстрим — ещё 4 с,
+# и клиенты LAN оставались без имён («интернет отвалился на неткрейзе»). keeper и проверка
+# слушателя видят такое как «всё хорошо», потому что имена проксируемых сайтов резолвит
+# сервер подписки, а не роутер.
+# Поэтому раз в 30 с проверяем сам апстрим из 07_dns.json: отвечает ли DoH-резолвер.
+DNS_UP=${DNS_UP:-https://1.1.1.1/dns-query?name=ya.ru&type=A}
+QF=/opt/var/xray-sub/q.bin
+upstream_ok() {
+    code=$(/opt/bin/curl -s -m 6 -o /dev/null -w '%{http_code}'            -H 'accept: application/dns-json' "$DNS_UP" 2>/dev/null)
+    [ "$code" = "200" ]
 }
 
 proc_ok() {
@@ -64,10 +79,22 @@ proc_ok() {
 fails=0
 restarts=0
 opened=0
-log "запущен: проверка каждые ${TICK}с (слушатель :5354 + процесс xray)${DRY:+, DRY=$DRY}"
+tick=0
+ANSWERS=1
+ANSWERS_EVERY=${ANSWERS_EVERY:-6}   # проверять реальный ответ раз в 6 тиков (30 с)
+# что спрашиваем у резолвера (ya.ru A) — файл готовим один раз
+if [ ! -s "$QF" ] && command -v base64 >/dev/null 2>&1; then
+    mkdir -p "$(dirname "$QF")"
+    echo "EjQBAAABAAAAAAAAAnlhA3J1AAABAAE=" | base64 -d > "$QF" 2>/dev/null
+fi
+log "запущен: проверка каждые ${TICK}с (слушатель :$DNP + процесс xray + DoH-апстрим)${DRY:+, DRY=$DRY}"
 
 while true; do
-    if listener_ok && proc_ok; then
+    if [ $((tick % ANSWERS_EVERY)) -eq 0 ]; then
+        if upstream_ok; then ANSWERS=1; else ANSWERS=0; fi
+    fi
+
+    if listener_ok && proc_ok && [ "$ANSWERS" = "1" ]; then
         if [ "$fails" -gt 0 ]; then
             log "DNS снова жив (было $fails провалов подряд)"
         fi
@@ -85,8 +112,11 @@ while true; do
         fails=$((fails + 1))
         if ! proc_ok; then
             log "провал $fails: процесс xray не найден"
+        elif ! listener_ok; then
+            log "провал $fails: нет слушателя :$DNP"
         else
-            log "провал $fails: нет слушателя :5354"
+            log "провал $fails: слушатель :$DNP есть, но DoH-апстрим не отвечает ($DNS_UP)"
+            ANSWERS=0
         fi
         if [ "$fails" -ge 2 ]; then
             if [ "$DRY" = "1" ]; then
@@ -118,5 +148,6 @@ while true; do
             fi
         fi
     fi
+    tick=$((tick + 1))
     sleep "$TICK"
 done

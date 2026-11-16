@@ -5,3 +5,6 @@ installer/keen-xray-mipsle
 installer/test/out*/
 SECRETS.md
 installer/keen-xray-1.0.zip
+
+# рабочие логи скриптов
+*.log
