@@ -1,0 +1,33 @@
+#!/opt/bin/sh
+# Автозапуск панели Xray (lighttpd на 192.168.2.1:8090).
+PATH=/opt/bin:/opt/sbin:/usr/bin:/bin
+CONF=/opt/etc/lighttpd/xray-panel.conf
+PID=/opt/var/run/lighttpd-xray.pid
+
+case "$1" in
+  start)
+    if [ -f "$PID" ] && kill -0 "$(cat "$PID")" 2>/dev/null; then
+      echo "уже запущен, pid $(cat "$PID")"; exit 0
+    fi
+    /opt/sbin/lighttpd -f "$CONF"
+    echo "панель на http://192.168.2.1:8090"
+    ;;
+  stop)
+    [ -f "$PID" ] && kill "$(cat "$PID")" 2>/dev/null
+    rm -f "$PID"
+    echo "остановлен"
+    ;;
+  restart)
+    $0 stop; sleep 1; $0 start
+    ;;
+  status)
+    if [ -f "$PID" ] && kill -0 "$(cat "$PID")" 2>/dev/null; then
+      echo "работает, pid $(cat "$PID")"
+    else
+      echo "не запущен"
+    fi
+    ;;
+  *)
+    echo "usage: $0 {start|stop|restart|status}"
+    ;;
+esac

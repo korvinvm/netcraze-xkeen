@@ -4,7 +4,11 @@
 #         всё мертво: клиентов на прямой канал, обновляем подписку напрямую и ищем в ней заново.
 set -u
 
-SUB_URL="${SUB_URL:-https://sub.conn-liberty.net/connection/subs/254305ad-65c9-4e84-b29d-66b9722e816b}"
+# Адрес подписки берётся из файла, чтобы его можно было менять без правки скрипта
+# (веб-панель на :8090 пишет именно этот файл). Переменная окружения важнее файла.
+SUB_URL_FILE="/opt/etc/xray/sub.url"
+SUB_URL="${SUB_URL:-$(head -n 1 "$SUB_URL_FILE" 2>/dev/null | tr -d '\r\n')}"
+[ -n "$SUB_URL" ] || SUB_URL="https://sub.conn-liberty.net/connection/subs/43b9f200-05bf-4790-8ebc-1ffbd50fc37f"
 WORK="/opt/var/xray-sub"
 CFG="/opt/etc/xray/configs"
 SOCKS="127.0.0.1:1082"

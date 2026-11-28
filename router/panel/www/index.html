@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Прокси на роутере</title>
+<style>
+  :root{
+    --bg:#11141a; --card:#1a1f28; --line:#28303c; --text:#e6ebf3;
+    --muted:#8a94a6; --accent:#5aa9ff; --ok:#3ecf8e; --warn:#f5c451; --bad:#f26d6d;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px 14px 40px;background:var(--bg);color:var(--text);
+       font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+  .wrap{max-width:640px;margin:0 auto}
+  h1{font-size:19px;margin:0 0 2px;font-weight:600}
+  .sub{color:var(--muted);font-size:12.5px;margin-bottom:16px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:12px}
+  .card h2{font-size:13px;font-weight:600;color:var(--muted);margin:0 0 10px;
+           text-transform:uppercase;letter-spacing:.04em}
+  .row{display:flex;justify-content:space-between;gap:12px;padding:5px 0;font-size:14px}
+  .row .k{color:var(--muted)}
+  .row .v{text-align:right;word-break:break-all}
+  .pill{display:inline-block;padding:2px 9px;border-radius:999px;font-size:12px;font-weight:600}
+  .pill.on{background:rgba(62,207,142,.15);color:var(--ok)}
+  .pill.off{background:rgba(242,109,109,.15);color:var(--bad)}
+  .pill.wait{background:rgba(245,196,81,.15);color:var(--warn)}
+  input[type=url]{width:100%;padding:11px 12px;border-radius:11px;border:1px solid var(--line);
+       background:#0e1117;color:var(--text);font-size:13.5px;font-family:ui-monospace,Consolas,monospace}
+  .btns{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+  button{flex:1 1 auto;min-width:150px;padding:11px 14px;border-radius:11px;border:1px solid var(--line);
+       background:#222936;color:var(--text);font-size:14px;font-weight:600;cursor:pointer}
+  button:active{transform:translateY(1px)}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#08111d}
+  button.ghost{background:transparent;font-weight:500;color:var(--muted)}
+  button:disabled{opacity:.45;cursor:default}
+  .hist button{display:flex;gap:10px;align-items:center;justify-content:space-between;width:100%;text-align:left;
+       margin-bottom:6px;font-family:ui-monospace,Consolas,monospace;font-size:12px;font-weight:400;color:#c7d2e2}
+  .hist .u{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .hist .go{flex:0 0 auto;color:var(--accent);font-family:inherit;font-size:11.5px}
+  .hist button.cur{border-color:var(--ok);color:var(--ok)}
+  .msg{margin-top:10px;font-size:13px;min-height:18px}
+  .msg.ok{color:var(--ok)} .msg.bad{color:var(--bad)} .msg.wait{color:var(--warn)}
+  .log{font-family:ui-monospace,Consolas,monospace;font-size:11.5px;color:var(--muted);
+       margin-top:8px;word-break:break-all}
+  a{color:var(--accent)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Прокси на роутере</h1>
+  <div class="sub">подписка VLESS · туннель Xray · <span id="guard">сторож</span></div>
+
+  <div class="card">
+    <h2>Сейчас</h2>
+    <div class="row"><span class="k">Туннель</span><span class="v" id="tunnel">—</span></div>
+    <div class="row"><span class="k">Выход в интернет</span><span class="v" id="exit">—</span></div>
+    <div class="row"><span class="k">Активный сервер</span><span class="v" id="tag">—</span></div>
+    <div class="row"><span class="k">Серверов в подписке</span><span class="v" id="nodes">—</span></div>
+    <div class="btns">
+      <button class="ghost" onclick="act('test.sh','проверяю выход…')">Проверить выход</button>
+      <button class="ghost" onclick="act('sync.sh','обновляю серверы…')">Обновить серверы</button>
+      <button class="ghost" onclick="act('restart.sh','перезапускаю туннель…')">Перезапустить</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Подписка</h2>
+    <input id="url" type="url" spellcheck="false" placeholder="https://…/subs/…">
+    <div class="sub" style="margin:8px 0 0">вставь адрес из личного кабинета — панель сама скачает серверы и перезапустит туннель</div>
+    <div class="btns">
+      <button class="primary" onclick="applyUrl()">Применить и перезапустить</button>
+    </div>
+    <div class="msg" id="msg"></div>
+  </div>
+
+  <div class="card hist" id="histCard" style="display:none">
+    <h2>Раньше стояли</h2>
+    <div id="hist"></div>
+  </div>
+
+  <div class="log" id="log"></div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+let busy = false, lastUrl = '';
+
+function say(text, kind){ const m = $('msg'); m.textContent = text; m.className = 'msg ' + (kind || ''); }
+
+function fmtTime(ts){
+  if(!ts) return '';
+  const d = new Date(ts*1000), now = Date.now()/1000;
+  const diff = Math.round(now - ts);
+  if(diff < 60) return 'только что';
+  if(diff < 3600) return Math.round(diff/60) + ' мин назад';
+  return d.toLocaleString('ru-RU',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'});
+}
+
+function esc(s){ return (s||'').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+
+function short(url){ return (url||'').replace(/^https?:\/\//,''); }
+
+async function refresh(){
+  try{
+    const r = await fetch('cgi/status.sh', {cache:'no-store'});
+    const s = await r.json();
+    const working = s.xray == 1;
+    $('tunnel').innerHTML = working
+      ? '<span class="pill on">работает</span>'
+      : '<span class="pill off">не работает</span>';
+    $('exit').textContent = s.exit_ip ? s.exit_ip + (s.exit_at ? ' · ' + fmtTime(s.exit_at) : '') : 'не проверялся';
+    $('tag').textContent = s.tag || '—';
+    $('nodes').textContent = s.nodes + (s.alive ? ' · живых ' + s.alive : '');
+    $('guard').textContent = s.guard == 1 ? 'сторож на месте' : 'сторож не запущен';
+    $('log').textContent = s.log || '';
+    if(document.activeElement !== $('url') && s.url !== lastUrl){ $('url').value = s.url; lastUrl = s.url; }
+
+    if(s.applying == 1) say('переключаю подписку… туннель на минуту пропадёт', 'wait');
+    else if(s.syncing == 1) say('обновляю серверы…', 'wait');
+
+    const box = $('hist'), card = $('histCard');
+    const list = (s.history || []).filter(u => u !== s.url);
+    if(list.length){
+      card.style.display = '';
+      box.innerHTML = list.map(u =>
+        `<button onclick="applyUrl('${esc(u)}')" title="${esc(u)}"><span class="u">${esc(short(u))}</span><span class="go">переключить</span></button>`
+      ).join('');
+    } else card.style.display = 'none';
+    busy = s.applying == 1 || s.syncing == 1;
+  }catch(e){ $('log').textContent = 'панель не отвечает: ' + e; }
+}
+
+async function post(script, body){
+  const r = await fetch('cgi/' + script, {method:'POST', body: body || '', cache:'no-store'});
+  return await r.json();
+}
+
+async function act(script, text){
+  say(text, 'wait');
+  try{
+    const d = await post(script);
+    say(d.ok ? text : (d.error || 'не вышло'), d.ok ? 'wait' : 'bad');
+  }catch(e){ say('ошибка: ' + e, 'bad'); }
+  refresh();
+}
+
+async function applyUrl(preset){
+  const url = (preset || $('url').value || '').trim();
+  if(!url) return say('вставь адрес подписки', 'bad');
+  if(!/^https:\/\/\S+\/\S+/.test(url)) return say('нужен полный https-адрес подписки', 'bad');
+  if(!preset && !confirm('Переключить подписку на этот адрес?\n\n' + url + '\n\nТуннель на минуту пропадёт.')) return;
+  say('переключаю…', 'wait');
+  try{
+    const d = await post('apply.sh', url);
+    if(d.ok){ lastUrl = url; say('принято, идёт переключение — страница обновится сама', 'wait'); }
+    else say(d.error || 'не принято', 'bad');
+  }catch(e){ say('ошибка: ' + e, 'bad'); }
+  refresh();
+}
+
+refresh();
+setInterval(refresh, 4000);
+</script>
+</body>
+</html>
