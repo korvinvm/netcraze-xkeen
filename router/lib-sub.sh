@@ -31,10 +31,25 @@ state_set() {
     evt "tunnel_$1" "${2:-}"
 }
 
+# Есть ли у роутера внешний интернет. Раньше проверялись 1.1.1.1 и api.ipify.org —
+# их в РФ душат и блокируют, и 29.11.2026 сторож несколько минут подряд объявлял
+# «нет WAN» при живом канале. Клиентов при этом переводило на прямой выход, а там
+# YouTube и всё остальное лежит: «интернет пропал» на 10 минут.
+# IPv4-адрес хоста через резолвер роутера. curl резолвит иначе (и под VPN может
+# промахнуться) — для TCP-проверок нужен честный адрес.
+resolve_host() {
+    nslookup "$1" 2>/dev/null | sed -n "s/^Address [0-9]*: //p" | awk '{print $1}' \
+        | grep -E "^[0-9]+\\." | tail -n 1
+}
+
 wan_up() {
-    /opt/bin/curl --noproxy '*' -s -m 6 -o /dev/null https://1.1.1.1 2>/dev/null && return 0
-    /opt/bin/curl --noproxy '*' -s -m 6 -o /dev/null https://api.ipify.org 2>/dev/null && return 0
-    return 1
+    nslookup ya.ru 2>/dev/null | grep -q "Address [0-9]*: [0-9]" || return 1
+    # сертификат не важен: нужен только факт открытого TCP до российского адреса
+    /opt/bin/curl --noproxy '*' -s -m 5 --connect-timeout 3 -o /dev/null "https://77.88.55.242/" 2>/dev/null
+    case $? in
+        6|7|28) return 1 ;;
+    esac
+    return 0
 }
 
 wan_ip() {

@@ -85,21 +85,35 @@ host_port_of() {
 # --- проверки ----------------------------------------------------------------
 # Дешёвая проба: один запрос через SOCKS с коротким таймаутом.
 probe() {
-    ip=$(/opt/bin/curl -s -m 4 --connect-timeout 2 --socks5-hostname 127.0.0.1:1082 \
-            https://api.ipify.org 2>/dev/null)
-    [ -n "$ip" ] || return 1
-    # защита от fail-open: при правилах на direct SOCKS отдаёт наш же WAN-адрес
-    w=$(cat "$WORK/wan_ip" 2>/dev/null)
-    wat=$(cat "$WORK/wan_at" 2>/dev/null || echo 0)
-    if [ -z "$w" ] || [ $(( $(date +%s) - wat )) -gt 600 ]; then
-        w=$(wan_ip)
-        if [ -n "$w" ]; then
-            echo "$w" > "$WORK/wan_ip"
-            date +%s > "$WORK/wan_at"
+    # 1) связность через туннель: 204 без тела — быстро и стабильно, в отличие от
+    #    api.ipify.org, который в РФ периодически душат (29.11.2026 из-за этого
+    #    проба врала, и сторож зря считал живой туннель мёртвым)
+    /opt/bin/curl -s -m 4 --connect-timeout 2 -o /dev/null --socks5-hostname 127.0.0.1:1082 \
+            http://cp.cloudflare.com/generate_204 2>/dev/null || return 1
+    # 2) раз в 2 минуты сверяем выходной адрес с WAN: если SOCKS отдаёт наш же
+    #    адрес — клиенты на прямом канале (fail-open), туннеля фактически нет
+    now=$(date +%s)
+    last_ip=$(cat "$WORK/ip_check" 2>/dev/null || echo 0)
+    if [ $((now - last_ip)) -ge 120 ]; then
+        ip=$(/opt/bin/curl -s -m 5 --connect-timeout 2 --socks5-hostname 127.0.0.1:1082 \
+                https://api.ipify.org 2>/dev/null)
+        if [ -n "$ip" ]; then
+            echo "$now" > "$WORK/ip_check"
+            echo "$ip" > "$WORK/exip"
+            w=$(cat "$WORK/wan_ip" 2>/dev/null)
+            wat=$(cat "$WORK/wan_at" 2>/dev/null || echo 0)
+            if [ -z "$w" ] || [ $((now - wat)) -gt 600 ]; then
+                w=$(wan_ip)
+                if [ -n "$w" ]; then
+                    echo "$w" > "$WORK/wan_ip"
+                    echo "$now" > "$WORK/wan_at"
+                fi
+            fi
+            if [ -n "$w" ] && [ "$ip" = "$w" ]; then return 1; fi
         fi
+    else
+        ip=$(cat "$WORK/exip" 2>/dev/null)
     fi
-    if [ -n "$w" ] && [ "$ip" = "$w" ]; then return 1; fi
-    echo "$ip" > "$WORK/exip"
     return 0
 }
 
@@ -247,7 +261,11 @@ alive_scan() {
             p=${hp#* }
             [ -n "$h" ] || exit 0
             [ -n "$p" ] || p=443
-            port_open "$h" "$p" && echo "$tag"
+            # резолвим сами: если DNS роутера икнул, curl вернёт 6 и сервер
+            # будет выглядеть мёртвым, хотя он живой
+            hip=$(resolve_host "$h")
+            [ -n "$hip" ] || hip=$h
+            port_open "$hip" "$p" && echo "$tag"
         ) > "$tmpd/$n" 2>/dev/null &
     done < "$POOL"
     wait
@@ -323,7 +341,7 @@ while [ $tick -lt $MAX_TICKS ]; do
             log "туннель снова отвечает ($ip)"
         fi
         state_set up
-        rm -f "$WORK/down_since"
+        rm -f "$WORK/down_since" "$WORK/wan_fails"
         fails=0
         # routing мог переехать, а файл тега — нет (смена не подтвердилась сразу)
         if [ $((tick % 5)) -eq 0 ]; then
@@ -348,9 +366,16 @@ while [ $tick -lt $MAX_TICKS ]; do
             rm -f "$WORK/down_since"
             fails=0
         elif ! wan_up; then
-            log "нет интернета у самого роутера — клиенты напрямую"
-            evt "wan_down" ""
-            apply_direct
+            # переводим клиентов на прямой выход только после двух проверок подряд:
+            # одна ложная «нет сети» стоила 10 минут без YouTube
+            wf=$(( $(cat "$WORK/wan_fails" 2>/dev/null || echo 0) + 1 ))
+            echo "$wf" > "$WORK/wan_fails"
+            log "нет интернета у роутера (проверка $wf из 2)"
+            evt "wan_down" "проверка $wf"
+            if [ "$wf" -ge 2 ]; then
+                log "интернета нет две проверки подряд — клиенты напрямую"
+                apply_direct
+            fi
             fails=0
         elif [ "$fails" -lt "$FAILS_TO_SWITCH" ] || [ "$downtime" -lt "$DOWN_GRACE" ]; then
             # ложная смерть: ждём полные DOWN_GRACE секунд, прежде чем рвать соединение

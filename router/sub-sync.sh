@@ -154,7 +154,9 @@ alive_subset() {
             p=$(echo "$hp" | cut -d' ' -f2)
             [ -n "$h" ] || exit 0
             [ -n "$p" ] || p=443
-            port_open "$h" "$p" && echo "$tag"
+            hip=$(resolve_host "$h")
+            [ -n "$hip" ] || hip=$h
+            port_open "$hip" "$p" && echo "$tag"
         ) > "$tmpd/$n" 2>/dev/null &
     done
     wait
@@ -239,6 +241,14 @@ done
 
 # 4. всё мертво: клиентов на прямой канал и тянем подписку заново — напрямую
 if [ -z "$ok_tag" ]; then
+    # Защита от ложного «весь пул мёртв» (29.11.2026 такой случай перевёл клиентов
+    # на прямой канал и убил YouTube на 10 минут): если туннель реально отвечает,
+    # ничего не ломаем.
+    if t=$(tunnel_ip) && [ -n "$t" ]; then
+        log "пул объявлен мёртвым, но туннель отвечает ($t) — оставляю как есть"
+        evt "pool_false_dead" "туннель жив $t"
+        exit 0
+    fi
     log "все серверы мертвы — клиентов на прямой канал, обновляю подписку заново"
     apply_direct
     if fetch_sub "$WORK/sub.retry"; then
@@ -266,6 +276,10 @@ if [ -z "$ok_tag" ]; then
 fi
 
 if [ -z "$ok_tag" ]; then
+    if t=$(tunnel_ip) && [ -n "$t" ]; then
+        log "живого сервера не нашлось, но туннель отвечает ($t) — не переводим напрямую"
+        exit 0
+    fi
     log "живого сервера нет — работаем напрямую, повтор через сторож"
     [ -f "$WORK/04_outbounds.prev" ] && cp "$WORK/04_outbounds.prev" "$CFG/04_outbounds.json"
     apply_direct
