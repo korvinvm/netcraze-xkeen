@@ -1,31 +1,38 @@
 #!/bin/sh
 # Круглосуточный сторож туннеля.
 #
-# Идея: держим наготове список серверов из уже скачанного конфига и при обрыве
-# переключаемся на живой — без ожидания подписки и без шторма перезапусков.
-#
 #   каждые 10 с  — дешёвая проверка через SOCKS (4 с на попытку)
-#   2 провала    — параллельный скан всего пула по TCP, затем одна попытка
-#                  на кандидата (Xray перезапускается не чаще раза в 20 с)
-#   чёрный список — сервер, который не поднялся, 10 минут не трогаем
-#   пул пуст     — запускаем обновление подписки
+#   15 с простоя — только тогда считаем сервер мёртвым (защита от ложной смерти:
+#                  короткий пакет-лосс или подвисание на пару секунд не повод
+#                  рвать соединение и перезапускать Xray)
+#   смена        — параллельный скан пула по TCP, кандидаты по приоритету
+#                  (быстрые серверы выше, тормозящие — в самый низ)
+#   раз в 10 мин — замер скорости активного сервера; если просел вдвое против
+#                  кандидата — переезд (не чаще раза в 30 мин)
 #   раз в час    — плановое обновление подписки
-#   раз в 5 мин  — если живых серверов меньше 5, обновляем подписку
+#   раз в 5 мин  — если живых меньше 5, обновляем подписку
 #
 TICK=${TICK:-10}
 MAX_TICKS=${KEEPER_TICKS:-100000000}
-# 2 провала по ~4 с — сервер считается мёртвым за 10-15 с, а не за минуту
 FAILS_TO_SWITCH=${FAILS_TO_SWITCH:-2}
-# Пауза между сменами сервера: каждая смена = перезапуск Xray = 4-8 с без DNS
+# Сколько секунд непрерывного простоя нужно, чтобы не сомневаться: сервер мёртв.
+# Ложная смерть (потеря пакетов, короткий сбой у провайдера) дешевле переждать,
+# чем перезапускать Xray и терять DNS у всех клиентов.
+DOWN_GRACE=${DOWN_GRACE:-15}
+# Пауза между сменами сервера и минимальный интервал перезапуска Xray
 ROTATE_COOLDOWN=${ROTATE_COOLDOWN:-20}
-# Минимальный интервал между перезапусками Xray и предохранитель от шторма
 RESTART_GAP=${RESTART_GAP:-20}
 MAX_RESTARTS_5MIN=${MAX_RESTARTS_5MIN:-6}
+# Замер качества: сколько КБ/с считать «сервер еле дышит» и как часто мерить
+SLOW_KBPS=${SLOW_KBPS:-400}
+QUALITY_EVERY=${QUALITY_EVERY:-600}
+SPEED_URL=${SPEED_URL:-https://speed.cloudflare.com/__down?bytes=3000000}
 WORK="/opt/var/xray-sub"
 CFG="/opt/etc/xray/configs"
 POOL="$WORK/pool.txt"
 ALIVE="$WORK/alive.txt"
 BLACKLIST="$WORK/blacklist"
+QUALITY="$WORK/quality"
 PIDF="/opt/var/run/keeper.pid"
 LOCK="/opt/var/run/keeper.lock"
 # cron и автозапуск дают пустой PATH — без этого jq/curl не находятся
@@ -53,7 +60,9 @@ trap 'rm -rf "$LOCK"; rm -f "$PIDF"' EXIT INT TERM
 
 # --- что сейчас используется -------------------------------------------------
 current_tag() {
-    jq -r '[.routing.rules[]?.outboundTag | select(. != null and . != "direct" and . != "block")] | .[0] // empty' \
+    # именно proxy-тег: первым в правилах идёт dns-out (inboundTag dns-in), и
+    # старый вариант «первый не-direct» возвращал его вместо сервера
+    jq -r '[.routing.rules[]?.outboundTag | select(. != null and (. | startswith("proxy")))] | .[0] // empty' \
         "$CFG/05_routing.json" 2>/dev/null
 }
 
@@ -74,9 +83,7 @@ host_port_of() {
 }
 
 # --- проверки ----------------------------------------------------------------
-# Дешёвая проба: один запрос через SOCKS с коротким таймаутом. Раньше здесь был
-# tunnel_ip (proxy_ip 10 с + wan_ip 8 с) — на мёртвом туннеле одна проба стоила
-# до 18 с, и «две пробы» растягивались на минуту.
+# Дешёвая проба: один запрос через SOCKS с коротким таймаутом.
 probe() {
     ip=$(/opt/bin/curl -s -m 4 --connect-timeout 2 --socks5-hostname 127.0.0.1:1082 \
             https://api.ipify.org 2>/dev/null)
@@ -97,12 +104,55 @@ probe() {
 }
 
 probe_sites() {
-    # три независимых адреса: если все молчат — это не сайт, это туннель
     n=0
     for url in https://1.1.1.1 https://ya.ru https://cloudflare.com; do
         /opt/bin/curl -s -m 3 --connect-timeout 2 -o /dev/null --socks5-hostname 127.0.0.1:1082 "$url" 2>/dev/null && n=$((n+1))
     done
     [ "$n" -ge 1 ]
+}
+
+# --- качество канала ----------------------------------------------------------
+# РКН научился не убивать сервер, а душить: соединение есть, проба проходит,
+# но скорость падает в разы. Поэтому меряем реальную загрузку через SOCKS
+# (3 МБ) и запоминаем КБ/с на сервер.
+measure_speed() {
+    out=$(/opt/bin/curl -s -m 20 --connect-timeout 4 --socks5-hostname 127.0.0.1:1082 \
+            -o /dev/null -w '%{speed_download}' "$SPEED_URL" 2>/dev/null)
+    kbps=$(printf '%.0f' "$(echo "${out:-0}" | awk '{print $1/1024}')" 2>/dev/null)
+    [ "${kbps:-0}" -gt 0 ] || return 1
+    echo "$kbps"
+}
+
+record_quality() {
+    now=$(date +%s)
+    { grep -v -F "$1 " "$QUALITY" 2>/dev/null; echo "$1 $2 $now"; } > "$QUALITY.tmp"
+    mv "$QUALITY.tmp" "$QUALITY"
+}
+
+quality_of() {
+    awk -v t="$1" '$1 == t { print $2 }' "$QUALITY" 2>/dev/null | tail -n 1
+}
+
+# Приоритет кандидатов: быстрые — выше, «прошёл проверку, но еле дышит» — в самый
+# низ (как возможно скомпрометированный). Неизвестные — в середине.
+rank_candidates() {
+    : > "$WORK/rank"
+    now=$(date +%s)
+    while read -r tag; do
+        [ -n "$tag" ] || continue
+        qk=$(quality_of "$tag")
+        qts=$(awk -v t="$tag" '$1 == t { print $3 }' "$QUALITY" 2>/dev/null | tail -n 1)
+        if [ -z "$qk" ] || [ -z "$qts" ] || [ $((now - qts)) -gt 86400 ]; then
+            score=700
+        elif [ "$qk" -lt "$SLOW_KBPS" ]; then
+            # тормозит — вниз, независимо от того, что проба проходит
+            score=$((qk / 10))
+        else
+            score=$qk
+        fi
+        echo "$score $tag" >> "$WORK/rank"
+    done < "$WORK/scan"
+    sort -rn "$WORK/rank" -o "$WORK/rank" 2>/dev/null
 }
 
 # --- перезапуск Xray с предохранителями ---------------------------------------
@@ -112,7 +162,6 @@ restart_xray() {
     if [ "$last" -gt 0 ] 2>/dev/null && [ $((now - last)) -lt "$RESTART_GAP" ]; then
         sleep $(( RESTART_GAP - (now - last) ))
     fi
-    # окно 5 минут: не больше MAX_RESTARTS_5MIN перезапусков, иначе шторм
     : >> "$WORK/restarts"
     cut -d' ' -f1 "$WORK/restarts" 2>/dev/null | awk -v n="$(date +%s)" '$1 > n-300' > "$WORK/restarts.tmp" 2>/dev/null
     mv "$WORK/restarts.tmp" "$WORK/restarts" 2>/dev/null
@@ -143,9 +192,8 @@ switch_to() {
     fi
     rm -f "$WORK/fallback_direct"
     restart_xray || { log "перезапуск запрещён предохранителем"; return 1; }
-    # Xray поднимается не мгновенно: до 8 с, проба теперь короткая
     i=0
-    while [ "$i" -lt 4 ]; do
+    while [ "$i" -lt 6 ]; do
         sleep 2
         if probe; then
             log "переключились на $tag — туннель отвечает"
@@ -154,6 +202,10 @@ switch_to() {
             state_set up
             echo "$tag" > "$WORK/current"
             echo "$tag" > "$WORK/current_tag"
+            rm -f "$WORK/down_since"
+            # качество нового сервера — в фоне, чтобы не задерживать работу
+            ( k=$(measure_speed); [ -n "$k" ] && { record_quality "$tag" "$k"; evt "quality" "$tag $k KB/s"; } ) \
+                </dev/null >/dev/null 2>&1 &
             return 0
         fi
         i=$((i + 1))
@@ -180,8 +232,6 @@ blacklist_add() {
 }
 
 # --- параллельный скан пула ---------------------------------------------------
-# 13 последовательных проб по 4-6 с — это минута, в течение которой сторож
-# вообще не смотрит на туннель. Сканируем параллельно: 3-6 с на весь пул.
 alive_scan() {
     refresh_pool
     if [ ! -s "$POOL" ]; then : > "$WORK/scan"; echo 0; return 0; fi
@@ -215,8 +265,9 @@ try_servers() {
         log "ни один сервер пула не отвечает по TCP"
         return 1
     fi
+    rank_candidates
     tries=0
-    while read -r tag; do
+    while read -r score tag; do
         [ -n "$tag" ] || continue
         [ "$tag" = "$cur" ] && continue
         if [ "$tries" -ge 3 ]; then break; fi
@@ -225,11 +276,11 @@ try_servers() {
             continue
         fi
         tries=$((tries + 1))
-        log "пробую $tag"
+        log "пробую $tag (приоритет $score)"
         if switch_to "$tag"; then return 0; fi
         blacklist_add "$tag"
-    done < "$WORK/scan"
-    log "живые по TCP не подошли — нужен пересбор"
+    done < "$WORK/rank"
+    log "кандидаты не подошли — нужен пересбор"
     return 1
 }
 
@@ -241,22 +292,24 @@ count_alive() {
 }
 
 # --- главный цикл -------------------------------------------------------------
-log "сторож запущен: проверка каждые ${TICK}с, серверов в списке $(refresh_pool; wc -l < "$POOL" 2>/dev/null)"
-evt "keeper_start" "tick=${TICK} fails=${FAILS_TO_SWITCH}"
-# Роутер мог перезагрузиться в состоянии fail-open (правила на direct). Тогда
-# обычная проба «через socks» видит ISP-адрес и всё выглядит здоровым, поэтому
-# при старте сразу делаем полный пересбор с перебором серверов.
+log "сторож запущен: проверка каждые ${TICK}с, простой до смены ${DOWN_GRACE}с, серверов $(refresh_pool; wc -l < "$POOL" 2>/dev/null)"
+evt "keeper_start" "tick=${TICK} grace=${DOWN_GRACE} slow=${SLOW_KBPS}"
 if [ -f "$WORK/fallback_direct" ]; then
     log "старт при включённом прямом выходе — возвращаю туннель полным пересбором"
     FORCE_SYNC=1 /opt/etc/xray/sub-sync.sh
 fi
-# время прошлых проверок храним на диске: проход живёт 5 минут, cron поднимает новый
 [ -f "$WORK/last_hour" ] || echo 0 > "$WORK/last_hour"
 [ -f "$WORK/last_min5" ] || echo 0 > "$WORK/last_min5"
+[ -f "$WORK/last_quality" ] || echo 0 > "$WORK/last_quality"
 hour_start=$(cat "$WORK/last_hour" 2>/dev/null || echo 0)
 min5_start=$(cat "$WORK/last_min5" 2>/dev/null || echo 0)
+q_start=$(cat "$WORK/last_quality" 2>/dev/null || echo 0)
 [ "$hour_start" -gt 0 ] 2>/dev/null || hour_start=$(date +%s)
 [ "$min5_start" -gt 0 ] 2>/dev/null || min5_start=$(date +%s)
+[ "$q_start" -gt 0 ] 2>/dev/null || q_start=$(date +%s)
+
+# файл простоя мог остаться с прошлого запуска (или с прыжка часов) — начинаем чисто
+rm -f "$WORK/down_since"
 
 tick=0
 fails=0
@@ -270,30 +323,48 @@ while [ $tick -lt $MAX_TICKS ]; do
             log "туннель снова отвечает ($ip)"
         fi
         state_set up
+        rm -f "$WORK/down_since"
         fails=0
+        # routing мог переехать, а файл тега — нет (смена не подтвердилась сразу)
+        if [ $((tick % 5)) -eq 0 ]; then
+            cur_now=$(current_tag)
+            if [ -n "$cur_now" ] && [ "$cur_now" != "$(cat "$WORK/current_tag" 2>/dev/null)" ]; then
+                echo "$cur_now" > "$WORK/current_tag"
+                evt "tag_sync" "$cur_now"
+            fi
+        fi
     else
         fails=$((fails + 1))
+        [ -f "$WORK/down_since" ] || date +%s > "$WORK/down_since"
+        downtime=$(( now - $(cat "$WORK/down_since" 2>/dev/null || echo "$now") ))
+        # часы на роутере иногда прыгают (NTP) — отрицательный простой не считаем
+        if [ "$downtime" -lt 0 ]; then
+            date +%s > "$WORK/down_since"
+            downtime=0
+        fi
         if probe_sites; then
             log "один сайт молчит, остальные отвечают — считаем туннель живым"
             state_set up
+            rm -f "$WORK/down_since"
             fails=0
         elif ! wan_up; then
             log "нет интернета у самого роутера — клиенты напрямую"
             evt "wan_down" ""
             apply_direct
             fails=0
-        elif [ "$fails" -lt "$FAILS_TO_SWITCH" ]; then
-            log "туннель не отвечает (проба $fails из $FAILS_TO_SWITCH) — ждём, сервер не меняем"
+        elif [ "$fails" -lt "$FAILS_TO_SWITCH" ] || [ "$downtime" -lt "$DOWN_GRACE" ]; then
+            # ложная смерть: ждём полные DOWN_GRACE секунд, прежде чем рвать соединение
+            log "туннель не отвечает ${downtime}с из ${DOWN_GRACE} (проба $fails) — жду, сервер не меняю"
         else
-            state_set down "проба $fails"
+            state_set down "простой ${downtime}с"
             now_s=$(date +%s)
             last=$(cat "$WORK/last_switch" 2>/dev/null || echo 0)
             if [ $((now_s - last)) -lt "$ROTATE_COOLDOWN" ]; then
                 log "смена сервера была $((now_s - last))с назад — пауза, чтобы не гонять Xray"
             else
                 echo "$now_s" > "$WORK/last_switch"
-                log "две пробы подряд без ответа — переключаю сервер"
-                evt "switch_start" "было $(cat "$WORK/current_tag" 2>/dev/null)"
+                log "простой ${downtime}с — сервер считается мёртвым, переключаю"
+                evt "switch_start" "было $(cat "$WORK/current_tag" 2>/dev/null), простой ${downtime}с"
                 if ! try_servers; then
                     log "свободных серверов нет — обновляю подписку"
                     evt "sync_trigger" "пул пуст или не поднялся"
@@ -301,6 +372,39 @@ while [ $tick -lt $MAX_TICKS ]; do
                 fi
             fi
             fails=0
+        fi
+    fi
+
+    # раз в 10 минут — качество активного сервера и, если он просел, переезд
+    if [ $((now - q_start)) -ge "$QUALITY_EVERY" ]; then
+        q_start=$now
+        echo "$now" > "$WORK/last_quality"
+        act=$(cat "$WORK/current_tag" 2>/dev/null)
+        if [ -n "$act" ]; then
+            k=$(measure_speed)
+            if [ -n "$k" ]; then
+                record_quality "$act" "$k"
+                evt "quality" "$act $k KB/s"
+                log "скорость $act: $k КБ/с (порог $SLOW_KBPS)"
+                if [ "$k" -lt "$SLOW_KBPS" ]; then
+                    # сервер формально жив, но еле дышит: если есть кандидат заметно
+                    # быстрее — уезжаем, и не чаще раза в 30 минут
+                    lq=$(cat "$WORK/last_qswitch" 2>/dev/null || echo 0)
+                    if [ $((now - lq)) -ge 1800 ]; then
+                        alive_scan >/dev/null
+                        rank_candidates
+                        best=$(head -n 1 "$WORK/rank" 2>/dev/null)
+                        bscore=${best%% *}
+                        btag=${best#* }
+                        if [ -n "$btag" ] && [ "$btag" != "$act" ] && [ "${bscore:-0}" -gt $((k * 2)) ]; then
+                            echo "$now" > "$WORK/last_qswitch"
+                            log "активный сервер тормозит ($k КБ/с) — переезжаю на $btag (≈$bscore КБ/с)"
+                            evt "slow_switch" "$act ${k}KB/s -> $btag"
+                            switch_to "$btag"
+                        fi
+                    fi
+                fi
+            fi
         fi
     fi
 
@@ -318,9 +422,6 @@ while [ $tick -lt $MAX_TICKS ]; do
         echo "$now" > "$WORK/last_min5"
         alive=$(count_alive)
         log "живых серверов: $alive"
-        # fail-open мог остаться включённым с прошлого раза: пока он есть, socks
-        # отдаёт ISP-адрес, и «туннель жив» проверками не поймать — нужен полный
-        # перебор подписки, а не тихое обновление файла
         if [ "${alive:-0}" -lt 5 ] || [ -f "$WORK/fallback_direct" ]; then
             log "серверов мало или включён прямой выход — полный пересбор с перебором"
             evt "sync_force" "живых ${alive:-0}"

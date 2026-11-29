@@ -56,6 +56,7 @@
     <div class="row"><span class="k">Туннель</span><span class="v" id="tunnel">—</span></div>
     <div class="row"><span class="k">Выход в интернет</span><span class="v" id="exit">—</span></div>
     <div class="row"><span class="k">Активный сервер</span><span class="v" id="tag">—</span></div>
+    <div class="row"><span class="k">Скорость</span><span class="v" id="speed">—</span></div>
     <div class="row"><span class="k">Серверов в подписке</span><span class="v" id="nodes">—</span></div>
     <div class="btns">
       <button class="ghost" onclick="act('test.sh','проверяю выход…')">Проверить выход</button>
@@ -111,6 +112,11 @@ async function refresh(){
       : '<span class="pill off">не работает</span>';
     $('exit').textContent = s.exit_ip ? s.exit_ip + (s.exit_at ? ' · ' + fmtTime(s.exit_at) : '') : 'не проверялся';
     $('tag').textContent = s.tag || '—';
+    $('speed').innerHTML = s.speed > 0
+      ? (s.speed < 400
+          ? '<span class="pill wait">' + s.speed + ' КБ/с — задушен</span>'
+          : s.speed + ' КБ/с')
+      : 'не мерился';
     $('nodes').textContent = s.nodes + (s.alive ? ' · живых ' + s.alive : '');
     $('guard').textContent = s.guard == 1 ? 'сторож на месте' : 'сторож не запущен';
     $('log').textContent = s.log || '';

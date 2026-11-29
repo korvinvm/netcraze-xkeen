@@ -125,6 +125,20 @@ build_routing() {
     ' "$WORK/sub.json"
 }
 
+# Приоритет по качеству: сервер, который прошёл проверку, но еле дышит (РКН душит,
+# а не убивает), ставим в самый низ. Нет замера — середина.
+order_by_quality() {
+    slow=${SLOW_KBPS:-400}
+    for t in $1; do
+        qk=$(awk -v t="$t" '$1 == t { print $2 }' "$WORK/quality" 2>/dev/null | tail -n 1)
+        if [ -z "$qk" ]; then score=700
+        elif [ "$qk" -lt "$slow" ]; then score=$((qk / 10))
+        else score=$qk
+        fi
+        echo "$score $t"
+    done | sort -rn 2>/dev/null | awk '{print $2}' | tr '\n' ' '
+}
+
 # Параллельный TCP-скан: последовательные пробы по 4-6 с растягивали «все мертвы»
 # почти на минуту, причём каждую секунду этого времени клиенты были без DNS.
 alive_subset() {
@@ -213,7 +227,11 @@ if [ "${SKIP_CHECK_PROBE:-0}" != "1" ] && ! wan_up; then
     exit 0
 fi
 
-LIVE=$(alive_subset "$CAND")
+LIVE=$(order_by_quality "$(alive_subset "$CAND")")
+# текущий сервер остаётся первым: если он жив, незачем уезжать с него на «неизвестный»
+case " $LIVE " in
+    *" $CUR_TAG "*) LIVE="$CUR_TAG $(echo $LIVE | tr ' ' '\n' | grep -vx "$CUR_TAG" | tr '\n' ' ')" ;;
+esac
 log "по TCP отвечают: $(echo $LIVE | wc -w) из $(echo $CAND | tr ' ' '\n' | sort -u | grep -c .)"
 for tag in $LIVE; do
     if sweep "$tag"; then ok_tag="$tag"; break; fi
@@ -235,7 +253,7 @@ if [ -z "$ok_tag" ]; then
             printf '%s\n' $tried | sort -u > "$WORK/tried.txt"
             FRESH=$(printf '%s\n' $NEW | tr ' ' '\n' | grep -v -x -F -f "$WORK/tried.txt" | tr '\n' ' ')
             log "в новой подписке серверов: $(echo "$NEW" | wc -w), неопробованных: $(echo "$FRESH" | wc -w)"
-            LIVE2=$(alive_subset "$FRESH")
+            LIVE2=$(order_by_quality "$(alive_subset "$FRESH")")
             log "из них по TCP отвечают: $(echo $LIVE2 | wc -w)"
             for tag in $LIVE2; do
                 if sweep "$tag"; then ok_tag="$tag"; break; fi

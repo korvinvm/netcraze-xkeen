@@ -18,10 +18,12 @@ pidof xray >/dev/null 2>&1 && xr=1 || xr=0
 exit_ip=$(cut -d' ' -f1 "$WORK/panel-exit" 2>/dev/null)
 exit_at=$(cut -d' ' -f2 "$WORK/panel-exit" 2>/dev/null)
 last=$(tail -n 1 /opt/var/log/xray-sub.log 2>/dev/null)
+# скорость активного сервера из замера сторожа (КБ/с), пусто — ещё не мерили
+spd=$(awk -v t="$tag" '$1 == t { print $2 }' "$WORK/quality" 2>/dev/null | tail -n 1)
 
-printf '{"url":"%s","tag":"%s","nodes":%s,"pool":%s,"alive":%s,"xray":%s,"guard":%s,"syncing":%s,"applying":%s,"exit_ip":"%s","exit_at":"%s","log":"%s","history":[' \
+printf '{"url":"%s","tag":"%s","nodes":%s,"pool":%s,"alive":%s,"xray":%s,"guard":%s,"syncing":%s,"applying":%s,"exit_ip":"%s","exit_at":"%s","speed":%s,"log":"%s","history":[' \
     "$(json_str "$url")" "$(json_str "$tag")" "${nodes:-0}" "${pool:-0}" "${alive:-0}" "$xr" "$guard" "$syncing" "$applying" \
-    "$(json_str "$exit_ip")" "$(json_str "$exit_at")" "$(json_str "$last")" > /tmp/panel-status.json
+    "$(json_str "$exit_ip")" "$(json_str "$exit_at")" "${spd:-0}" "$(json_str "$last")" > /tmp/panel-status.json
 
 first=1
 while IFS= read -r h; do
