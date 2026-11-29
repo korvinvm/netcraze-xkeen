@@ -25,7 +25,7 @@ RESTART_GAP=${RESTART_GAP:-20}
 MAX_RESTARTS_5MIN=${MAX_RESTARTS_5MIN:-6}
 # Замер качества: сколько КБ/с считать «сервер еле дышит» и как часто мерить
 SLOW_KBPS=${SLOW_KBPS:-400}
-QUALITY_EVERY=${QUALITY_EVERY:-600}
+QUALITY_EVERY=${QUALITY_EVERY:-300}
 SPEED_URL=${SPEED_URL:-https://speed.cloudflare.com/__down?bytes=3000000}
 WORK="/opt/var/xray-sub"
 CFG="/opt/etc/xray/configs"
@@ -407,11 +407,25 @@ while [ $tick -lt $MAX_TICKS ]; do
         act=$(cat "$WORK/current_tag" 2>/dev/null)
         if [ -n "$act" ]; then
             k=$(measure_speed)
+            # «дёрганость»: сервер может быть быстрым, но часть запросов просто
+            # виснет (РКН душит по-разному) — тогда видео дёргается, хотя проба жива
+            pr_ok=0
+            for i in 1 2 3 4 5; do
+                /opt/bin/curl -s -m 4 -o /dev/null --socks5-hostname 127.0.0.1:1082 \
+                    http://cp.cloudflare.com/generate_204 2>/dev/null && pr_ok=$((pr_ok + 1))
+            done
+            evt "flaky_check" "$act ok=${pr_ok}/5 speed=${k:-?}"
             if [ -n "$k" ]; then
                 record_quality "$act" "$k"
                 evt "quality" "$act $k KB/s"
-                log "скорость $act: $k КБ/с (порог $SLOW_KBPS)"
-                if [ "$k" -lt "$SLOW_KBPS" ]; then
+                log "скорость $act: $k КБ/с (порог $SLOW_KBPS), отклик ${pr_ok}/5"
+                # теряет пакеты — в тот же низ приоритетов, что и медленные
+                if [ "$pr_ok" -le 3 ] && [ "$k" -ge "$SLOW_KBPS" ]; then
+                    record_quality "$act" "$((k / 10))"
+                    evt "flaky_demote" "$act ${pr_ok}/5"
+                    log "$act дёргается (${pr_ok}/5) — опускаю в приоритете"
+                fi
+                if [ "$k" -lt "$SLOW_KBPS" ] || [ "$pr_ok" -le 3 ]; then
                     # сервер формально жив, но еле дышит: если есть кандидат заметно
                     # быстрее — уезжаем, и не чаще раза в 30 минут
                     lq=$(cat "$WORK/last_qswitch" 2>/dev/null || echo 0)
@@ -421,10 +435,14 @@ while [ $tick -lt $MAX_TICKS ]; do
                         best=$(head -n 1 "$WORK/rank" 2>/dev/null)
                         bscore=${best%% *}
                         btag=${best#* }
-                        if [ -n "$btag" ] && [ "$btag" != "$act" ] && [ "${bscore:-0}" -gt $((k * 2)) ]; then
+                        worth=0
+                        [ "${bscore:-0}" -gt $((k * 2)) ] && worth=1
+                        # дёрганый сервер меняем на любой заведомо нормальный
+                        [ "$pr_ok" -le 3 ] && [ "${bscore:-0}" -ge 700 ] && worth=1
+                        if [ -n "$btag" ] && [ "$btag" != "$act" ] && [ "$worth" = 1 ]; then
                             echo "$now" > "$WORK/last_qswitch"
-                            log "активный сервер тормозит ($k КБ/с) — переезжаю на $btag (≈$bscore КБ/с)"
-                            evt "slow_switch" "$act ${k}KB/s -> $btag"
+                            log "активный сервер плох ($k КБ/с, отклик ${pr_ok}/5) — переезжаю на $btag (≈$bscore)"
+                            evt "slow_switch" "$act ${k}KB/s ok${pr_ok}/5 -> $btag"
                             switch_to "$btag"
                         fi
                     fi
