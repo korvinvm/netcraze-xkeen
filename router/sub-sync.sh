@@ -125,6 +125,29 @@ build_routing() {
     ' "$WORK/sub.json"
 }
 
+# Параллельный TCP-скан: последовательные пробы по 4-6 с растягивали «все мертвы»
+# почти на минуту, причём каждую секунду этого времени клиенты были без DNS.
+alive_subset() {
+    list="$1"
+    tmpd="$WORK/pscan.d"
+    rm -rf "$tmpd"; mkdir -p "$tmpd"
+    n=0
+    for tag in $list; do
+        n=$((n + 1))
+        (
+            hp=$(host_port "$tag")
+            h=$(echo "$hp" | cut -d' ' -f1)
+            p=$(echo "$hp" | cut -d' ' -f2)
+            [ -n "$h" ] || exit 0
+            [ -n "$p" ] || p=443
+            port_open "$h" "$p" && echo "$tag"
+        ) > "$tmpd/$n" 2>/dev/null &
+    done
+    wait
+    cat "$tmpd"/* 2>/dev/null | sort -u | tr '\n' ' '
+    rm -rf "$tmpd"
+}
+
 # сервер живой только после двух успешных ответов подряд
 probe_tag() {
     i=0
@@ -190,7 +213,9 @@ if [ "${SKIP_CHECK_PROBE:-0}" != "1" ] && ! wan_up; then
     exit 0
 fi
 
-for tag in $CAND; do
+LIVE=$(alive_subset "$CAND")
+log "по TCP отвечают: $(echo $LIVE | wc -w) из $(echo $CAND | tr ' ' '\n' | sort -u | grep -c .)"
+for tag in $LIVE; do
     if sweep "$tag"; then ok_tag="$tag"; break; fi
 done
 
@@ -210,7 +235,9 @@ if [ -z "$ok_tag" ]; then
             printf '%s\n' $tried | sort -u > "$WORK/tried.txt"
             FRESH=$(printf '%s\n' $NEW | tr ' ' '\n' | grep -v -x -F -f "$WORK/tried.txt" | tr '\n' ' ')
             log "в новой подписке серверов: $(echo "$NEW" | wc -w), неопробованных: $(echo "$FRESH" | wc -w)"
-            for tag in $FRESH; do
+            LIVE2=$(alive_subset "$FRESH")
+            log "из них по TCP отвечают: $(echo $LIVE2 | wc -w)"
+            for tag in $LIVE2; do
                 if sweep "$tag"; then ok_tag="$tag"; break; fi
             done
         fi

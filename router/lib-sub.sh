@@ -13,6 +13,24 @@ ASSET="/opt/etc/xray/dat"
 
 log() { echo "$(date '+%Y-%m-%d %H:%M:%S') [$(basename "$0")] $*" >> "$LOG"; }
 
+# --- журнал событий -----------------------------------------------------------
+# Формат: epoch|время|тип|подробности. По нему tools/analyze_events.py считает
+# простои (от первого провала до восстановления), смены серверов и окна без DNS.
+EVT="/opt/var/log/xray-events.log"
+evt() {
+    printf '%s|%s|%s\n' "$(date +%s)" "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$EVT" 2>/dev/null
+    if [ -s "$EVT" ] && [ "$(wc -l < "$EVT" 2>/dev/null || echo 0)" -gt 6000 ]; then
+        tail -n 3000 "$EVT" > "$EVT.tmp" 2>/dev/null && mv "$EVT.tmp" "$EVT"
+    fi
+}
+
+# Состояние туннеля с записью в журнал только при смене — чтобы не засорять.
+state_set() {
+    [ -f "$WORK/state" ] && [ "$(cat "$WORK/state" 2>/dev/null)" = "$1" ] && return 0
+    echo "$1" > "$WORK/state" 2>/dev/null
+    evt "tunnel_$1" "${2:-}"
+}
+
 wan_up() {
     /opt/bin/curl --noproxy '*' -s -m 6 -o /dev/null https://1.1.1.1 2>/dev/null && return 0
     /opt/bin/curl --noproxy '*' -s -m 6 -o /dev/null https://api.ipify.org 2>/dev/null && return 0

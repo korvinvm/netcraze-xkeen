@@ -2,30 +2,30 @@
 # Круглосуточный сторож туннеля.
 #
 # Идея: держим наготове список серверов из уже скачанного конфига и при обрыве
-# переключаемся на следующий за пару секунд — без ожидания подписки.
+# переключаемся на живой — без ожидания подписки и без шторма перезапусков.
 #
-#   каждые 15 с  — проверка туннеля, при провале проверка ещё двух сайтов
-#   сразу       — переключение на следующий сервер из списка (до 5 попыток)
-#   список пуст — запускаем обновление подписки
-#   раз в час   — плановое обновление подписки
-#   раз в 5 мин — если живых серверов меньше 5, обновляем подписку
+#   каждые 10 с  — дешёвая проверка через SOCKS (4 с на попытку)
+#   2 провала    — параллельный скан всего пула по TCP, затем одна попытка
+#                  на кандидата (Xray перезапускается не чаще раза в 20 с)
+#   чёрный список — сервер, который не поднялся, 10 минут не трогаем
+#   пул пуст     — запускаем обновление подписки
+#   раз в час    — плановое обновление подписки
+#   раз в 5 мин  — если живых серверов меньше 5, обновляем подписку
 #
-TICK=15
-# сколько тиков живёт проход: по умолчанию бесконечно (автозапуск),
-# cron может задать KEEPER_TICKS=20 и поднимать заново каждую минуту
+TICK=${TICK:-10}
 MAX_TICKS=${KEEPER_TICKS:-100000000}
-# Сколько тиков подряд без ответа считать смертью сервера. 2 вместо 3: простой при
-# смене выхода сокращается с ~2.5 мин до ~45 с. Ложных смен это не добавляет, потому
-# что перед каждым счётом уже идёт probe_sites из трёх адресов: если хоть один отвечает,
-# туннель считается живым и счётчик сбрасывается.
+# 2 провала по ~4 с — сервер считается мёртвым за 10-15 с, а не за минуту
 FAILS_TO_SWITCH=${FAILS_TO_SWITCH:-2}
-# Пауза между сменами сервера. Каждая смена = перезапуск Xray = 4-8 с без DNS у всех
-# клиентов LAN, поэтому при повальном отказе пула нельзя крутить серверы каждые 15 с.
-ROTATE_COOLDOWN=${ROTATE_COOLDOWN:-30}
+# Пауза между сменами сервера: каждая смена = перезапуск Xray = 4-8 с без DNS
+ROTATE_COOLDOWN=${ROTATE_COOLDOWN:-20}
+# Минимальный интервал между перезапусками Xray и предохранитель от шторма
+RESTART_GAP=${RESTART_GAP:-20}
+MAX_RESTARTS_5MIN=${MAX_RESTARTS_5MIN:-6}
 WORK="/opt/var/xray-sub"
 CFG="/opt/etc/xray/configs"
 POOL="$WORK/pool.txt"
 ALIVE="$WORK/alive.txt"
+BLACKLIST="$WORK/blacklist"
 PIDF="/opt/var/run/keeper.pid"
 LOCK="/opt/var/run/keeper.lock"
 # cron и автозапуск дают пустой PATH — без этого jq/curl не находятся
@@ -67,21 +67,64 @@ refresh_pool() {
     fi
 }
 
+# host и port сервера по тегу
+host_port_of() {
+    jq -r --arg t "$1" '.outbounds[] | select(.tag == $t) | .settings.vnext[0]
+        | "\(.address) \(.port // 443)"' "$CFG/04_outbounds.json" 2>/dev/null | head -n 1
+}
+
 # --- проверки ----------------------------------------------------------------
+# Дешёвая проба: один запрос через SOCKS с коротким таймаутом. Раньше здесь был
+# tunnel_ip (proxy_ip 10 с + wan_ip 8 с) — на мёртвом туннеле одна проба стоила
+# до 18 с, и «две пробы» растягивались на минуту.
 probe() {
-    # tunnel_ip, а не сырой curl через socks: при переведённых на direct правилах
-    # socks отдаёт собственный ISP-адрес, и «туннель жив» оказывается ложью
-    tunnel_ip >/dev/null
+    ip=$(/opt/bin/curl -s -m 4 --connect-timeout 2 --socks5-hostname 127.0.0.1:1082 \
+            https://api.ipify.org 2>/dev/null)
+    [ -n "$ip" ] || return 1
+    # защита от fail-open: при правилах на direct SOCKS отдаёт наш же WAN-адрес
+    w=$(cat "$WORK/wan_ip" 2>/dev/null)
+    wat=$(cat "$WORK/wan_at" 2>/dev/null || echo 0)
+    if [ -z "$w" ] || [ $(( $(date +%s) - wat )) -gt 600 ]; then
+        w=$(wan_ip)
+        if [ -n "$w" ]; then
+            echo "$w" > "$WORK/wan_ip"
+            date +%s > "$WORK/wan_at"
+        fi
+    fi
+    if [ -n "$w" ] && [ "$ip" = "$w" ]; then return 1; fi
+    echo "$ip" > "$WORK/exip"
+    return 0
 }
 
 probe_sites() {
     # три независимых адреса: если все молчат — это не сайт, это туннель
-    tunnel_ip >/dev/null || return 1
     n=0
     for url in https://1.1.1.1 https://ya.ru https://cloudflare.com; do
-        /opt/bin/curl -s -m 4 -o /dev/null --socks5-hostname 127.0.0.1:1082 "$url" 2>/dev/null && n=$((n+1))
+        /opt/bin/curl -s -m 3 --connect-timeout 2 -o /dev/null --socks5-hostname 127.0.0.1:1082 "$url" 2>/dev/null && n=$((n+1))
     done
     [ "$n" -ge 1 ]
+}
+
+# --- перезапуск Xray с предохранителями ---------------------------------------
+restart_xray() {
+    now=$(date +%s)
+    last=$(cat "$WORK/last_restart" 2>/dev/null || echo 0)
+    if [ "$last" -gt 0 ] 2>/dev/null && [ $((now - last)) -lt "$RESTART_GAP" ]; then
+        sleep $(( RESTART_GAP - (now - last) ))
+    fi
+    # окно 5 минут: не больше MAX_RESTARTS_5MIN перезапусков, иначе шторм
+    : >> "$WORK/restarts"
+    cut -d' ' -f1 "$WORK/restarts" 2>/dev/null | awk -v n="$(date +%s)" '$1 > n-300' > "$WORK/restarts.tmp" 2>/dev/null
+    mv "$WORK/restarts.tmp" "$WORK/restarts" 2>/dev/null
+    if [ "$(wc -l < "$WORK/restarts" 2>/dev/null | tr -d ' ')" -ge "$MAX_RESTARTS_5MIN" ]; then
+        log "перезапусков Xray уже $MAX_RESTARTS_5MIN за 5 мин — не трогаю, нужен пересбор"
+        evt "restart_denied" "больше $MAX_RESTARTS_5MIN за 5 мин"
+        return 1
+    fi
+    date +%s >> "$WORK/restarts"
+    date +%s > "$WORK/last_restart"
+    /opt/etc/init.d/S24xray restart >/dev/null 2>&1
+    return 0
 }
 
 # --- переключение ------------------------------------------------------------
@@ -99,14 +142,16 @@ switch_to() {
         return 1
     fi
     rm -f "$WORK/fallback_direct"
-    /opt/etc/init.d/S24xray restart >/dev/null 2>&1
-    # Xray после перезапуска поднимается не мгновенно: даём до 15 с,
-    # иначе живой сервер объявляется мёртвым и мы меняем его впустую
+    restart_xray || { log "перезапуск запрещён предохранителем"; return 1; }
+    # Xray поднимается не мгновенно: до 8 с, проба теперь короткая
     i=0
-    while [ "$i" -lt 5 ]; do
-        sleep 3
+    while [ "$i" -lt 4 ]; do
+        sleep 2
         if probe; then
             log "переключились на $tag — туннель отвечает"
+            evt "switch_ok" "$tag $ip"
+            evt "tunnel_up" "$ip после смены"
+            state_set up
             echo "$tag" > "$WORK/current"
             echo "$tag" > "$WORK/current_tag"
             return 0
@@ -117,45 +162,87 @@ switch_to() {
     return 1
 }
 
-try_servers() {
+# --- чёрный список ------------------------------------------------------------
+is_blacklisted() {
+    [ -s "$BLACKLIST" ] || return 1
+    now=$(date +%s)
+    while read -r t ts; do
+        [ "$t" = "$1" ] || continue
+        [ -n "$ts" ] && [ $((now - ts)) -lt 600 ] && return 0
+    done < "$BLACKLIST"
+    return 1
+}
+
+blacklist_add() {
+    now=$(date +%s)
+    { grep -v -F "$1 " "$BLACKLIST" 2>/dev/null; echo "$1 $now"; } > "$BLACKLIST.tmp"
+    mv "$BLACKLIST.tmp" "$BLACKLIST"
+}
+
+# --- параллельный скан пула ---------------------------------------------------
+# 13 последовательных проб по 4-6 с — это минута, в течение которой сторож
+# вообще не смотрит на туннель. Сканируем параллельно: 3-6 с на весь пул.
+alive_scan() {
     refresh_pool
-    [ -s "$POOL" ] || { log "список серверов пуст"; return 1; }
+    if [ ! -s "$POOL" ]; then : > "$WORK/scan"; echo 0; return 0; fi
+    tmpd="$WORK/scan.d"
+    rm -rf "$tmpd"; mkdir -p "$tmpd"
+    n=0
+    while read -r tag; do
+        [ -n "$tag" ] || continue
+        n=$((n + 1))
+        (
+            hp=$(host_port_of "$tag")
+            h=${hp% *}
+            p=${hp#* }
+            [ -n "$h" ] || exit 0
+            [ -n "$p" ] || p=443
+            port_open "$h" "$p" && echo "$tag"
+        ) > "$tmpd/$n" 2>/dev/null &
+    done < "$POOL"
+    wait
+    cat "$tmpd"/* 2>/dev/null | sort -u > "$WORK/scan.new"
+    mv "$WORK/scan.new" "$WORK/scan"
+    rm -rf "$tmpd"
+    wc -l < "$WORK/scan" 2>/dev/null | tr -d ' '
+}
+
+try_servers() {
     cur=$(current_tag)
+    alive=$(alive_scan)
+    evt "pool_scan" "живых по TCP: ${alive:-0}"
+    if [ "${alive:-0}" -eq 0 ]; then
+        log "ни один сервер пула не отвечает по TCP"
+        return 1
+    fi
     tries=0
     while read -r tag; do
         [ -n "$tag" ] || continue
         [ "$tag" = "$cur" ] && continue
+        if [ "$tries" -ge 3 ]; then break; fi
+        if is_blacklisted "$tag"; then
+            log "$tag в чёрном списке — пропускаю"
+            continue
+        fi
         tries=$((tries + 1))
-        [ "$tries" -gt 5 ] && break
         log "пробую $tag"
-        switch_to "$tag" && return 0
-    done < "$POOL"
-    log "перебрали 5 серверов — все молчат"
+        if switch_to "$tag"; then return 0; fi
+        blacklist_add "$tag"
+    done < "$WORK/scan"
+    log "живые по TCP не подошли — нужен пересбор"
     return 1
 }
 
 # --- сколько живых серверов ---------------------------------------------------
 count_alive() {
-    refresh_pool
-    n=0
-    : > "$ALIVE"
-    while read -r tag; do
-        [ -n "$tag" ] || continue
-        host=$(jq -r --arg t "$tag" '.outbounds[] | select(.tag == $t) | .settings.vnext[0].address // empty'             "$CFG/04_outbounds.json" 2>/dev/null)
-        port=$(jq -r --arg t "$tag" '.outbounds[] | select(.tag == $t) | (.settings.vnext[0].port // 443)'             "$CFG/04_outbounds.json" 2>/dev/null)
-        [ -n "$host" ] || continue
-        # VLESS не отвечает по HTTP: проверяем сам порт — это быстрее и не врёт.
-        # busybox nc тут не подходит: -w он не понимает и возвращает usage error
-        if port_open "$host" "${port:-443}"; then
-            echo "$tag" >> "$ALIVE"
-            n=$((n + 1))
-        fi
-    done < "$POOL"
-    echo "$n"
+    n=$(alive_scan)
+    cp "$WORK/scan" "$ALIVE" 2>/dev/null
+    echo "${n:-0}"
 }
 
 # --- главный цикл -------------------------------------------------------------
 log "сторож запущен: проверка каждые ${TICK}с, серверов в списке $(refresh_pool; wc -l < "$POOL" 2>/dev/null)"
+evt "keeper_start" "tick=${TICK} fails=${FAILS_TO_SWITCH}"
 # Роутер мог перезагрузиться в состоянии fail-open (правила на direct). Тогда
 # обычная проба «через socks» видит ISP-адрес и всё выглядит здоровым, поэтому
 # при старте сразу делаем полный пересбор с перебором серверов.
@@ -177,18 +264,28 @@ while [ $tick -lt $MAX_TICKS ]; do
     tick=$((tick + 1))
     now=$(date +%s)
 
-    if ! probe; then
+    if probe; then
+        if [ "$fails" -ge "$FAILS_TO_SWITCH" ]; then
+            evt "tunnel_up" "$ip"
+            log "туннель снова отвечает ($ip)"
+        fi
+        state_set up
+        fails=0
+    else
         fails=$((fails + 1))
         if probe_sites; then
             log "один сайт молчит, остальные отвечают — считаем туннель живым"
+            state_set up
             fails=0
         elif ! wan_up; then
             log "нет интернета у самого роутера — клиенты напрямую"
+            evt "wan_down" ""
             apply_direct
             fails=0
         elif [ "$fails" -lt "$FAILS_TO_SWITCH" ]; then
             log "туннель не отвечает (проба $fails из $FAILS_TO_SWITCH) — ждём, сервер не меняем"
         else
+            state_set down "проба $fails"
             now_s=$(date +%s)
             last=$(cat "$WORK/last_switch" 2>/dev/null || echo 0)
             if [ $((now_s - last)) -lt "$ROTATE_COOLDOWN" ]; then
@@ -196,15 +293,15 @@ while [ $tick -lt $MAX_TICKS ]; do
             else
                 echo "$now_s" > "$WORK/last_switch"
                 log "две пробы подряд без ответа — переключаю сервер"
+                evt "switch_start" "было $(cat "$WORK/current_tag" 2>/dev/null)"
                 if ! try_servers; then
                     log "свободных серверов нет — обновляю подписку"
+                    evt "sync_trigger" "пул пуст или не поднялся"
                     /opt/etc/xray/sub-sync.sh
                 fi
             fi
             fails=0
         fi
-    else
-        fails=0
     fi
 
     # раз в час — свежая подписка
@@ -224,11 +321,13 @@ while [ $tick -lt $MAX_TICKS ]; do
         # fail-open мог остаться включённым с прошлого раза: пока он есть, socks
         # отдаёт ISP-адрес, и «туннель жив» проверками не поймать — нужен полный
         # перебор подписки, а не тихое обновление файла
-        if [ "$alive" -lt 5 ] || [ -f "$WORK/fallback_direct" ]; then
+        if [ "${alive:-0}" -lt 5 ] || [ -f "$WORK/fallback_direct" ]; then
             log "серверов мало или включён прямой выход — полный пересбор с перебором"
+            evt "sync_force" "живых ${alive:-0}"
             FORCE_SYNC=1 /opt/etc/xray/sub-sync.sh
         fi
     fi
 
-    sleep $TICK
+    # в провале проверяем чаще: пока туннель лежит, каждая секунда — простой
+    if [ "$fails" -gt 0 ]; then sleep 3; else sleep $TICK; fi
 done

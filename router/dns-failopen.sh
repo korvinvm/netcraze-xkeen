@@ -20,6 +20,9 @@ MARK=/opt/var/run/dns-failopen
 LOG=/opt/var/log/dns-watch.log
 
 log() { echo "$(date '+%Y-%m-%d %H:%M:%S') [dns-failopen] $*" >> "$LOG"; }
+# в общий журнал событий — по нему анализатор считает окна, когда имена шли мимо туннеля
+EVT=/opt/var/log/xray-events.log
+evtf() { printf '%s|%s|%s\n' "$(date +%s)" "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$EVT"; }
 
 add_rule() {
     chain="$1"; proto="$2"
@@ -46,6 +49,7 @@ case "${1:-status}" in
     done
     echo 1 > "$MARK"
     log "включён: DNS клиентов идёт к резолверу роутера (Xray :5354 не отвечает)"
+    evtf "dns_failopen_on" "имена идут к резолверу роутера"
     ;;
   off)
     for chain in lanxray guestxray; do
@@ -54,6 +58,7 @@ case "${1:-status}" in
     done
     rm -f "$MARK"
     log "выключен: DNS снова через Xray :5354"
+    evtf "dns_failopen_off" "DNS снова через туннель"
     ;;
   status)
     if has_rule lanxray udp && has_rule guestxray udp; then

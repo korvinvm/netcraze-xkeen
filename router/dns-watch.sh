@@ -59,8 +59,12 @@ listener_ok() {
 # Поэтому раз в 30 с проверяем сам апстрим из 07_dns.json: отвечает ли DoH-резолвер.
 DNS_UP=${DNS_UP:-https://1.1.1.1/dns-query?name=ya.ru&type=A}
 QF=/opt/var/xray-sub/q.bin
+# Проверяем ровно тот путь, которым ходят клиенты: DoH через SOCKS-вход Xray.
+# Прямой curl к 1.1.1.1 отвечает всегда (у роутера есть свой интернет) и врёт:
+# клиенты в это время получают таймаут, потому что их DNS идёт через туннель.
 upstream_ok() {
-    code=$(/opt/bin/curl -s -m 6 -o /dev/null -w '%{http_code}'            -H 'accept: application/dns-json' "$DNS_UP" 2>/dev/null)
+    code=$(/opt/bin/curl -s -m 4 --connect-timeout 2 --socks5-hostname 127.0.0.1:1082 \
+            -o /dev/null -w '%{http_code}' -H 'accept: application/dns-json' "$DNS_UP" 2>/dev/null)
     [ "$code" = "200" ]
 }
 
@@ -90,7 +94,9 @@ fi
 log "запущен: проверка каждые ${TICK}с (слушатель :$DNP + процесс xray + DoH-апстрим)${DRY:+, DRY=$DRY}"
 
 while true; do
-    if [ $((tick % ANSWERS_EVERY)) -eq 0 ]; then
+    # в состоянии «не отвечает» проверяем каждый тик: восстановление ловим за 5 с,
+    # а не за полминуты ожидания следующего замера
+    if [ $((tick % ANSWERS_EVERY)) -eq 0 ] || [ "$ANSWERS" = "0" ]; then
         if upstream_ok; then ANSWERS=1; else ANSWERS=0; fi
     fi
 
@@ -110,20 +116,38 @@ while true; do
         restarts=0
     else
         fails=$((fails + 1))
+        need_restart=0
         if ! proc_ok; then
             log "провал $fails: процесс xray не найден"
+            need_restart=1
         elif ! listener_ok; then
             log "провал $fails: нет слушателя :$DNP"
+            need_restart=1
         else
             log "провал $fails: слушатель :$DNP есть, но DoH-апстрим не отвечает ($DNS_UP)"
             ANSWERS=0
+            # Перезапуск Xray здесь НЕ лечит: сервер мёртв, DoH придёт по тому же
+            # мёртвому туннелю. 29.11.2026 такой перезапуск шёл каждые 15-20 с,
+            # поднимал Xray заново без сервера и растянул обрыв на 16 минут.
+            # Вместо этого сразу возвращаем клиентам имена: DNS идёт к резолверу
+            # роутера, ломаются только проксируемые сайты, а не «весь интернет».
+            if [ "$fails" -ge 2 ] && [ "$opened" = "0" ]; then
+                if [ "$DRY" = "1" ]; then
+                    log "DRY: включил бы fail-open DNS"
+                else
+                    log "туннель мёртв — включаю fail-open DNS, имена идут к резолверу роутера"
+                    [ -x "$FAILOPEN" ] && "$FAILOPEN" on
+                    evt "dns_failopen" "on: DoH через туннель не отвечает"
+                fi
+                opened=1
+            fi
         fi
-        if [ "$fails" -ge 2 ]; then
+        if [ "$fails" -ge 2 ] && [ "$need_restart" = "1" ]; then
             if [ "$DRY" = "1" ]; then
                 log "DRY: перезапустил бы /opt/etc/init.d/S24xray"
             else
                 log "перезапускаю Xray (/opt/etc/init.d/S24xray restart)"
-                /opt/etc/init.d/S24xray restart >> "$LOG" 2>&1
+                /opt/etc/init.d/S24xray restart >>/dev/null 2>&1
             fi
             restarts=$((restarts + 1))
             fails=0
