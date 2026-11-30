@@ -280,8 +280,18 @@ try_servers() {
     alive=$(alive_scan)
     evt "pool_scan" "живых по TCP: ${alive:-0}"
     if [ "${alive:-0}" -eq 0 ]; then
-        log "ни один сервер пула не отвечает по TCP"
-        return 1
+        # TCP-скан врёт нулём, когда РКН режет адреса пачкой: connect-timeout
+        # короткий, все 13 серверов разом выглядят мёртвыми. 30.11.2026 из-за
+        # этого сторож ушёл в полный пересбор подписки и потерял 2 минуты,
+        # хотя туннель был жив. Даём скану второй шанс.
+        log "скан пула дал 0 живых — перепроверяю через 5 с"
+        sleep 5
+        alive=$(alive_scan)
+        evt "pool_rescan" "живых по TCP: ${alive:-0}"
+        if [ "${alive:-0}" -eq 0 ]; then
+            log "ни один сервер пула не отвечает по TCP"
+            return 1
+        fi
     fi
     rank_candidates
     tries=0
@@ -465,7 +475,11 @@ while [ $tick -lt $MAX_TICKS ]; do
         echo "$now" > "$WORK/last_min5"
         alive=$(count_alive)
         log "живых серверов: $alive"
-        if [ "${alive:-0}" -lt 5 ] || [ -f "$WORK/fallback_direct" ]; then
+        # Полный пересбор гасит Xray и стоит минуты простоя, поэтому он нужен
+        # только когда работать реально не на чем: пул пуст или клиенты уже на
+        # прямом выходе. «Мало живых» при живом туннеле — не повод рвать Xray
+        # каждые 5 минут (30.11.2026 так и было: 0..3 живых по скану при 3 МБ/с).
+        if [ "${alive:-0}" -eq 0 ] || [ -f "$WORK/fallback_direct" ]; then
             log "серверов мало или включён прямой выход — полный пересбор с перебором"
             evt "sync_force" "живых ${alive:-0}"
             FORCE_SYNC=1 /opt/etc/xray/sub-sync.sh

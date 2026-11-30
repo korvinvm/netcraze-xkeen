@@ -142,12 +142,23 @@ while true; do
                 opened=1
             fi
         fi
+        # keeper.sh меняет сервер сам и в этот момент гасит и поднимает Xray.
+        # Если влезть своим restart, второй перезапуск убивает только что
+        # поднятый конфиг: 30.11.2026 09:13 так растянуло обрыв с 20 до 89 с.
+        if [ "$fails" -ge 2 ] && [ "$need_restart" = "1" ]; then
+            kr_last=$(cat /opt/var/xray-sub/last_restart 2>/dev/null || echo 0)
+            if [ -f /opt/var/xray-sub/down_since ] ||                { [ "${kr_last:-0}" -gt 0 ] 2>/dev/null && [ $(( $(date +%s) - kr_last )) -lt 90 ]; }; then
+                log "сменой сервера занят keeper.sh — свой перезапуск Xray не делаю"
+                need_restart=0
+                fails=0
+            fi
+        fi
         if [ "$fails" -ge 2 ] && [ "$need_restart" = "1" ]; then
             if [ "$DRY" = "1" ]; then
                 log "DRY: перезапустил бы /opt/etc/init.d/S24xray"
             else
                 log "перезапускаю Xray (/opt/etc/init.d/S24xray restart)"
-                /opt/etc/init.d/S24xray restart >>/dev/null 2>&1
+                /opt/etc/init.d/S24xray restart >> "$LOG" 2>&1
             fi
             restarts=$((restarts + 1))
             fails=0
