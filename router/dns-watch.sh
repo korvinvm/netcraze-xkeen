@@ -85,6 +85,15 @@ restarts=0
 opened=0
 tick=0
 ANSWERS=1
+# Гистерезис fail-open. 30.11.2026 DNS мигал между резолвером роутера и Xray
+# 43 раза за полчаса: одного таймаута DoH хватало, чтобы увести имена мимо
+# туннеля, а одного ответа — чтобы вернуть. Клиенты в это время видели
+# «интернет отвалился» даже при живом туннеле.
+OPEN_AFTER=${OPEN_AFTER:-3}     # провалов подряд по 5 с (15 с), потом fail-open
+CLOSE_AFTER=${CLOSE_AFTER:-3}   # успехов подряд (15 с), потом назад в туннель
+COOLDOWN=${COOLDOWN:-30}        # пауза после возврата — защита от мигания
+ok_streak=0
+closed_at=0
 ANSWERS_EVERY=${ANSWERS_EVERY:-6}   # проверять реальный ответ раз в 6 тиков (30 с)
 # что спрашиваем у резолвера (ya.ru A) — файл готовим один раз
 if [ ! -s "$QF" ] && command -v base64 >/dev/null 2>&1; then
@@ -96,7 +105,7 @@ log "запущен: проверка каждые ${TICK}с (слушатель
 while true; do
     # в состоянии «не отвечает» проверяем каждый тик: восстановление ловим за 5 с,
     # а не за полминуты ожидания следующего замера
-    if [ $((tick % ANSWERS_EVERY)) -eq 0 ] || [ "$ANSWERS" = "0" ]; then
+    if [ $((tick % ANSWERS_EVERY)) -eq 0 ] || [ "$ANSWERS" = "0" ] || [ "$opened" = "1" ]; then
         if upstream_ok; then ANSWERS=1; else ANSWERS=0; fi
     fi
 
@@ -104,18 +113,25 @@ while true; do
         if [ "$fails" -gt 0 ]; then
             log "DNS снова жив (было $fails провалов подряд)"
         fi
+        ok_streak=$((ok_streak + 1))
         if [ "$opened" = "1" ]; then
-            if [ "$DRY" = "1" ]; then
-                log "DRY: снял бы fail-open"
-            else
-                [ -x "$FAILOPEN" ] && "$FAILOPEN" off
+            if [ "$ok_streak" -ge "$CLOSE_AFTER" ]; then
+                if [ "$DRY" = "1" ]; then
+                    log "DRY: снял бы fail-open"
+                else
+                    [ -x "$FAILOPEN" ] && "$FAILOPEN" off
+                fi
+                opened=0
+                closed_at=$(date +%s)
+            elif [ "$ok_streak" = "1" ]; then
+                log "DoH снова отвечает — жду $CLOSE_AFTER успехов подряд, fail-open пока держу"
             fi
-            opened=0
         fi
         fails=0
         restarts=0
     else
         fails=$((fails + 1))
+        ok_streak=0
         need_restart=0
         if ! proc_ok; then
             log "провал $fails: процесс xray не найден"
@@ -131,7 +147,7 @@ while true; do
             # поднимал Xray заново без сервера и растянул обрыв на 16 минут.
             # Вместо этого сразу возвращаем клиентам имена: DNS идёт к резолверу
             # роутера, ломаются только проксируемые сайты, а не «весь интернет».
-            if [ "$fails" -ge 2 ] && [ "$opened" = "0" ]; then
+            if [ "$fails" -ge "$OPEN_AFTER" ] && [ "$opened" = "0" ] &&                [ $(( $(date +%s) - closed_at )) -ge "$COOLDOWN" ]; then
                 if [ "$DRY" = "1" ]; then
                     log "DRY: включил бы fail-open DNS"
                 else

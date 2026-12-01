@@ -94,7 +94,10 @@ probe() {
     #    адрес — клиенты на прямом канале (fail-open), туннеля фактически нет
     now=$(date +%s)
     last_ip=$(cat "$WORK/ip_check" 2>/dev/null || echo 0)
-    if [ $((now - last_ip)) -ge 120 ]; then
+    # В прямом выходе (fail-open) адрес SOCKS сразу равен WAN — это не «туннель
+    # жив», а его отсутствие. Иначе сторож 2 минуты считал прямой канал туннелем
+    # и не возвращал прокси (30.11.2026 так прошло полчаса).
+    if [ $((now - last_ip)) -ge 120 ] || [ -f "$WORK/fallback_direct" ]; then
         ip=$(/opt/bin/curl -s -m 5 --connect-timeout 2 --socks5-hostname 127.0.0.1:1082 \
                 https://api.ipify.org 2>/dev/null)
         if [ -n "$ip" ]; then
@@ -118,6 +121,8 @@ probe() {
 }
 
 probe_sites() {
+    # в прямом выходе SOCKS отвечает через ISP — это не доказательство туннеля
+    [ -f "$WORK/fallback_direct" ] && return 1
     n=0
     for url in https://1.1.1.1 https://ya.ru https://cloudflare.com; do
         /opt/bin/curl -s -m 3 --connect-timeout 2 -o /dev/null --socks5-hostname 127.0.0.1:1082 "$url" 2>/dev/null && n=$((n+1))
