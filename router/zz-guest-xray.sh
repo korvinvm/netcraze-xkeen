@@ -1,6 +1,6 @@
 #!/bin/sh
 # Гостевая сеть (10.1.30.0/24) и помеченные политикой клиенты:
-#   весь TCP -> Xray :61220, DNS -> Xray :5354, IPv6 режется.
+#   весь TCP -> Xray :61220, DNS -> резолвер роутера, IPv6 режется.
 CHAIN="guestxray"
 NET="10.1.30.0/24"
 MARK="0xffffaac"
@@ -12,9 +12,11 @@ command -v iptables >/dev/null 2>&1 || exit 0
 iptables -t nat -N "$CHAIN" 2>/dev/null
 iptables -t nat -F "$CHAIN" 2>/dev/null
 
-# DNS первым делом
-iptables -t nat -A "$CHAIN" -p udp --dport 53 -j REDIRECT --to-ports 5354
-iptables -t nat -A "$CHAIN" -p tcp --dport 53 -j REDIRECT --to-ports 5354
+# DNS клиентов НЕ заворачиваем в Xray: его DNS-модуль (DoH 1.1.1.1/1.0.0.1 через прокси)
+# отдавал REFUSED — вся LAN оставалась без имён. Клиенты резолвят через dnsmasq роутера.
+# Проверено 2026-12-11: xray :5354 -> rcode=5 answers=0, error.log 8-17 тыс. "closed pipe"/час.
+iptables -t nat -A "$CHAIN" -p udp --dport 53 -j RETURN
+iptables -t nat -A "$CHAIN" -p tcp --dport 53 -j RETURN
 
 for net in 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 \
            172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4; do
@@ -30,11 +32,11 @@ iptables -t nat -I PREROUTING 1 -s "$NET" -j "$CHAIN"
 iptables -t nat -D PREROUTING -m connmark --mark "$MARK/$MASK" -j "$CHAIN" 2>/dev/null
 iptables -t nat -I PREROUTING 2 -m connmark --mark "$MARK/$MASK" -j "$CHAIN"
 
-# 3) основная сеть: DNS -> Xray :5354 (без утечки), 80/443 -> цепочка XKeen
+# 3) основная сеть: DNS -> резолвер роутера (fail-open, см. выше), 80/443 -> цепочка XKeen
 iptables -t nat -N lanxray 2>/dev/null
 iptables -t nat -F lanxray 2>/dev/null
-iptables -t nat -A lanxray -p udp --dport 53 -j REDIRECT --to-ports 5354
-iptables -t nat -A lanxray -p tcp --dport 53 -j REDIRECT --to-ports 5354
+iptables -t nat -A lanxray -p udp --dport 53 -j RETURN
+iptables -t nat -A lanxray -p tcp --dport 53 -j RETURN
 iptables -t nat -A lanxray -p tcp -m multiport --dports 80,443 -j REDIRECT --to-ports 61219
 iptables -t nat -A lanxray -j RETURN
 

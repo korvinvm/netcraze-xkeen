@@ -8,3 +8,7 @@ installer/keen-xray-1.0.zip
 
 # рабочие логи скриптов
 *.log
+
+# python
+__pycache__/
+*.pyc
